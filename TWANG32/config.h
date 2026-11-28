@@ -26,17 +26,30 @@
 #ifndef CONFIG_H
 	#define CONFIG_H
 
-#define DATA_PIN        16
+#define DATA_PIN        18
 #define CLOCK_PIN       17
+
+// Digital joystick (Commodore 64 / Amiga DB9) instead of the MPU6050 spring joystick.
+// Comment out to go back to the original accelerometer input (I2C).
+#define USE_DB9_JOYSTICK
+
+#ifdef USE_DB9_JOYSTICK
+	// ESP32 GPIOs wired to the DB9 connector (DB9 pin 8 goes to GND)
+	#define DB9_PIN_UP      32	// DB9 pin 1
+	#define DB9_PIN_DOWN    33	// DB9 pin 2
+	#define DB9_PIN_LEFT    13	// DB9 pin 3
+	#define DB9_PIN_RIGHT   14	// DB9 pin 4
+	#define DB9_PIN_FIRE    27	// DB9 pin 6
+#endif
 
 /* Game is rendered to this and scaled down to your strip.
  This allows level definitions to work on all strip lengths  */
 #define VIRTUAL_LED_COUNT 1000  
 
 // what type of LED Strip....uncomment to define only one of these
-#define USE_APA102
+//#define USE_APA102
 
-//#define USE_NEOPIXEL
+#define USE_NEOPIXEL
 
 // Check to make sure LED choice was done right
 #if !defined(USE_NEOPIXEL) && !defined(USE_APA102)

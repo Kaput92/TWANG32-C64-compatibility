@@ -39,6 +39,7 @@
 // twang files
 #include "config.h"
 #include "twang_mpu.h"
+#include "twang_db9joystick.h"
 #include "enemy.h"
 #include "particle.h"
 #include "spawner.h"
@@ -90,7 +91,17 @@ bool attacking = 0;                // Is the attack in progress?
 #define WIN_CLEAR_DURATION 1000
 #define WIN_OFF_DURATION 1200
 
+// Easter egg
+#define EGG_MAX_USES          3     // uses per game
+#define EGG_COMBO_FIRE_COUNT  10    // FIRE presses after UP and DOWN
+#define EGG_COMBO_TIMEOUT     6000  // ms of inactivity that reset the combo
+#define EGG_ANIM_DURATION     1200  // ms of the opening random animation
+#define MORSE_UNIT_MS         60    // dot length; a dash is 3 units
+#define MORSE_TONE_FREQ       800   // Hz
+#define MORSE_MAX_ELEMENTS    96    // marks + gaps of the message (69 needed)
+
 Twang_MPU accelgyro = Twang_MPU();
+Twang_DB9Joystick db9Joystick = Twang_DB9Joystick();
 CRGB leds[VIRTUAL_LED_COUNT];
 RunningMedian MPUAngleSamples = RunningMedian(5);
 RunningMedian MPUWobbleSamples = RunningMedian(5);
@@ -137,7 +148,8 @@ enum stages {
 	DEAD,
 	SCREENSAVER,
 	BOSS_KILLED,
-	GAMEOVER
+	GAMEOVER,
+	EASTER_EGG
 } stage;
 
 long stageStartTime;               // Stores the time the stage changed for stages that are time based
@@ -149,6 +161,20 @@ int lives = LIVES_PER_LEVEL;
 bool lastLevel = false;
 
 int score = 0;
+
+// Easter egg state
+uint8_t eggUsesLeft = EGG_MAX_USES;   // uses left in the current game
+uint8_t eggComboStep = 0;             // 0=wait UP, 1=wait DOWN, 2=count FIRE
+uint8_t eggComboFireCount = 0;
+long    eggComboLastMs = 0;
+bool    eggUpPrev = false, eggDownPrev = false, eggFirePrev = false;
+
+uint8_t morseDur[MORSE_MAX_ELEMENTS]; // length of each element, in units
+bool    morseOn[MORSE_MAX_ELEMENTS];  // true = mark (LEDs + tone)
+uint8_t morseCount = 0;
+uint8_t morseIndex = 0;
+long    morseElementEndMs = 0;
+bool    eggMorseStarted = false;
 
 #define FASTLED_SHOW_CORE 0  // -- The core to run FastLED.show()
 
@@ -162,19 +188,7 @@ static TaskHandle_t userTaskHandle = 0;
  */
 void FastLEDshowESP32()
 {
-    if (userTaskHandle == 0) {
-        // -- Store the handle of the current task, so that the show task can
-        //    notify it when it's done
-        userTaskHandle = xTaskGetCurrentTaskHandle();
-
-        // -- Trigger the show task
-        xTaskNotifyGive(FastLEDshowTaskHandle);
-
-        // -- Wait to be notified that it's done
-        const TickType_t xMaxBlockTime = pdMS_TO_TICKS( 200 );
-        ulTaskNotifyTake(pdTRUE, xMaxBlockTime);
-        userTaskHandle = 0;
-    }
+    FastLED.show();
 }
 
 /** show Task
@@ -201,10 +215,14 @@ void setup() {
 	Serial.print("\r\nTWANG32 VERSION: "); Serial.println(VERSION);	
 	
 	settings_init();	// load the user settings from EEPROM
-	
+
+#ifdef USE_DB9_JOYSTICK
+	db9Joystick.begin();
+#else
 	Wire.begin();
 	accelgyro.initialize();
-	
+#endif
+
 #ifdef USE_NEOPIXEL
   Serial.print("\r\nCompiled for WS2812B (Neopixel) LEDs");
   FastLED.addLeds<LED_TYPE, DATA_PIN>(leds, MAX_LEDS);
@@ -219,8 +237,6 @@ void setup() {
 	FastLED.setDither(1);
 	
 	// -- Create the ESP32 FastLED show task
-  xTaskCreatePinnedToCore(FastLEDshowTask, "FastLEDshowTask", 2048, NULL, 2, &FastLEDshowTaskHandle, FASTLED_SHOW_CORE); 
-
 	sound_init(DAC_AUDIO_PIN);
 	
 	ap_setup();
@@ -266,7 +282,7 @@ void loop() {
                 stage = WIN;
             }
         }else{
-            if(lastInputTime+TIMEOUT < mm){        
+            if(lastInputTime+TIMEOUT < mm && stage != EASTER_EGG){        
                 stage = SCREENSAVER;
             }
         }
@@ -345,6 +361,8 @@ void loop() {
             tickWin(mm);
         }else if(stage == BOSS_KILLED){
 					tickBossKilled(mm);					   
+         } else if (stage == EASTER_EGG) {
+						tickEasterEgg(mm);
          } else if (stage == GAMEOVER) {
 						if (stageStartTime+GAMEOVER_FADE_DURATION > mm)
 						{				 
@@ -358,7 +376,8 @@ void loop() {
 						// restart from the beginning
 						stage = STARTUP;
 						stageStartTime = millis();
-						lives = user_settings.lives_per_level;						
+						lives = user_settings.lives_per_level;
+						eggUsesLeft = EGG_MAX_USES;
 						
 						}          
          }        
@@ -1123,6 +1142,167 @@ void save_game_stats(bool bossKill)
 }
 
 // ---------------------------------
+// ---------- EASTER EGG -----------
+// ---------------------------------
+// UP -> DOWN -> FIRE x10 while playing: flashes a morse message on the
+// strip and skips to the next level.
+
+static const char* const MORSE_ALPHABET[26] = {
+	".-",   "-...", "-.-.", "-..",  ".",    "..-.", "--.",  "....", "..",
+	".---", "-.-",  ".-..", "--",   "-.",   "---",  ".--.", "--.-", ".-.",
+	"...",  "-",    "..-",  "...-", ".--",  "-..-", "-.--", "--.."
+};
+
+static const char EGG_MESSAGE[] = "calamity corp";
+
+const char* morseFor(char c) {
+	if (c >= 'a' && c <= 'z') return MORSE_ALPHABET[c - 'a'];
+	if (c >= 'A' && c <= 'Z') return MORSE_ALPHABET[c - 'A'];
+	return NULL;
+}
+
+void addMorseElement(uint8_t units, bool on) {
+	if (morseCount >= MORSE_MAX_ELEMENTS) return;
+	morseDur[morseCount] = units;
+	morseOn[morseCount] = on;
+	morseCount++;
+}
+
+// Builds the on/off timeline of the message. Standard morse timing:
+// dot 1 unit, dash 3, gap between marks 1, between letters 3, between words 7.
+void buildMorseTimeline() {
+	morseCount = 0;
+	for (int i = 0; EGG_MESSAGE[i] != '\0'; i++) {
+		char ch = EGG_MESSAGE[i];
+		if (ch == ' ') continue;   // word gap already queued
+		const char* code = morseFor(ch);
+		if (code == NULL) continue;
+
+		for (int s = 0; code[s] != '\0'; s++) {
+			addMorseElement(code[s] == '-' ? 3 : 1, true);
+			if (code[s + 1] != '\0') addMorseElement(1, false);   // gap between marks
+		}
+
+		char next = EGG_MESSAGE[i + 1];
+		if (next == '\0') break;
+		addMorseElement(next == ' ' ? 7 : 3, false);              // word or letter gap
+	}
+}
+
+void triggerEasterEgg() {
+	if (eggUsesLeft > 0) eggUsesLeft--;
+	buildMorseTimeline();
+	morseIndex = 0;
+	eggMorseStarted = false;
+	attacking = 0;
+	stage = EASTER_EGG;
+	stageStartTime = millis();
+}
+
+// Detects the combo on rising edges (the DB9 getters return debounced levels).
+void checkEasterEggCombo(bool up, bool down, bool fire) {
+	long mm = millis();
+
+	// only during play, not on the boss level, and while uses are left
+	if (stage != PLAY || lastLevel || eggUsesLeft == 0) {
+		eggComboStep = 0;
+		eggUpPrev = up; eggDownPrev = down; eggFirePrev = fire;
+		return;
+	}
+
+	if (eggComboStep > 0 && mm - eggComboLastMs > EGG_COMBO_TIMEOUT) {
+		eggComboStep = 0;
+	}
+
+	bool upEdge   = up   && !eggUpPrev;
+	bool downEdge = down && !eggDownPrev;
+	bool fireEdge = fire && !eggFirePrev;
+
+	if (eggComboStep == 0) {
+		if (upEdge) { eggComboStep = 1; eggComboLastMs = mm; }
+	}
+	else if (eggComboStep == 1) {
+		if (downEdge) { eggComboStep = 2; eggComboFireCount = 0; eggComboLastMs = mm; }
+		else if (upEdge) { eggComboLastMs = mm; }   // repeated UP keeps the combo alive
+	}
+	else {
+		// moving the stick cancels it, so normal play never triggers the combo
+		if (upEdge || downEdge) {
+			eggComboStep = 0;
+			eggComboFireCount = 0;
+			eggUpPrev = up; eggDownPrev = down; eggFirePrev = fire;
+			return;
+		}
+
+		if (fireEdge) {
+			eggComboFireCount++;
+			eggComboLastMs = mm;
+			if (eggComboFireCount >= EGG_COMBO_FIRE_COUNT) {
+				triggerEasterEgg();
+			}
+		}
+	}
+
+	eggUpPrev = up; eggDownPrev = down; eggFirePrev = fire;
+}
+
+void tickEasterEgg(long mm) {
+	long elapsed = mm - stageStartTime;
+
+	// phase A: random animation with the level-complete sound
+	if (elapsed < EGG_ANIM_DURATION) {
+		random_LED_flashes();
+		SFXwin();
+		return;
+	}
+
+	// phase B: morse message, one LED out of five
+	if (!eggMorseStarted) {
+		eggMorseStarted = true;
+		morseIndex = 0;
+		morseElementEndMs = mm + (long)morseDur[0] * MORSE_UNIT_MS;
+	}
+
+	if (morseIndex < morseCount && mm >= morseElementEndMs) {
+		morseIndex++;
+		if (morseIndex < morseCount) {
+			morseElementEndMs = mm + (long)morseDur[morseIndex] * MORSE_UNIT_MS;
+		}
+	}
+
+	if (morseIndex < morseCount) {
+		FastLED.clear();
+		if (morseOn[morseIndex]) {
+			// alternate red and green so consecutive marks are easy to tell apart
+			uint8_t onSoFar = 0;
+			for (uint8_t k = 0; k <= morseIndex && k < morseCount; k++) {
+				if (morseOn[k]) onSoFar++;
+			}
+			CRGB morseColour = (onSoFar % 2)
+				? CRGB(user_settings.led_brightness, 0, 0)
+				: CRGB(0, user_settings.led_brightness, 0);
+
+			for (int i = 0; i < user_settings.led_count; i += 5) {
+				leds[i] = morseColour;
+			}
+			sound(MORSE_TONE_FREQ, user_settings.audio_volume);
+		}
+		else {
+			soundOff();
+		}
+		return;
+	}
+
+	// phase C: bonus points and next level
+	soundOff();
+	FastLED.clear();
+	if (levelNumber != 0) {         // same rule as levelComplete()
+		score = score + (lives * 10);
+	}
+	nextLevel();
+}
+
+// ---------------------------------
 // --------- SCREENSAVER -----------
 // ---------------------------------
 void screenSaverTick(){
@@ -1155,6 +1335,35 @@ void getInput(){
         // if(digitalRead(leftButtonPinNumber) == HIGH) joystickTilt = -90;
         // if(digitalRead(rightButtonPinNumber) == HIGH) joystickTilt = 90;
         // if(digitalRead(attackButtonPinNumber) == HIGH) joystickWobble = ATTACK_THRESHOLD;
+
+#ifdef USE_DB9_JOYSTICK
+	db9Joystick.update();
+	joystickTilt = db9Joystick.getTilt();
+	if(JOYSTICK_DIRECTION == 1) {
+		joystickTilt = 0-joystickTilt;
+	}
+	joystickWobble = db9Joystick.getWobble();
+
+	#ifdef JOYSTICK_DEBUG
+		Serial.print("UP:"); Serial.print(db9Joystick.getRawUp());
+		Serial.print(" DOWN:"); Serial.print(db9Joystick.getRawDown());
+		Serial.print(" LEFT:"); Serial.print(db9Joystick.getRawLeft());
+		Serial.print(" RIGHT:"); Serial.print(db9Joystick.getRawRight());
+		Serial.print(" FIRE:"); Serial.print(db9Joystick.getRawFire());
+		Serial.print(" tilt:"); Serial.print(joystickTilt);
+		Serial.print(" wobble:"); Serial.println(joystickWobble);
+	#endif
+
+	// raw getters report physical pins: apply JOYSTICK_DIRECTION like the tilt
+	bool comboUp   = db9Joystick.getRawUp();
+	bool comboDown = db9Joystick.getRawDown();
+	if (JOYSTICK_DIRECTION == 1) {
+		bool comboTmp = comboUp; comboUp = comboDown; comboDown = comboTmp;
+	}
+	checkEasterEggCombo(comboUp, comboDown, db9Joystick.getRawFire());
+
+	return;
+#else
 	int16_t ax, ay, az;
 	int16_t gx, gy, gz;
 
@@ -1186,7 +1395,7 @@ void getInput(){
 			//Serial.print("tilt:"); Serial.println(joystickTilt);
 			//Serial.print("wobble:"); Serial.println(joystickWobble);
 		#endif
-		
+#endif
 }
 
 // ---------------------------------
